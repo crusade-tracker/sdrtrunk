@@ -299,7 +299,7 @@ def configure(RuntimeZipTask rt, List<String> jvmArgs) {
     //jdk.accessibility is used with assistive technologies like screen readers
     //java.management for JVM resource monitoring
     //java.base, java.logging, java.net.http, java.prefs, javafx.controls, javafx.swing - required by sdrtrunk (jdeps)
-    rt.extension.addModules('jdk.charsets', 'jdk.crypto.ec', 'jdk.incubator.vector', 'jdk.accessibility', 'java.management',
+    rt.extension.addModules('jdk.charsets', 'jdk.crypto.ec', 'jdk.incubator.vector', 'jdk.accessibility', 'java.management', 'jdk.management',
             'java.base', 'java.logging', 'java.net.http', 'java.prefs', 'javafx.controls', 'javafx.swing')
 
     //Use only the modules listed above.  The runtime plugin's module auto-detection uses a bundled ASM library that
