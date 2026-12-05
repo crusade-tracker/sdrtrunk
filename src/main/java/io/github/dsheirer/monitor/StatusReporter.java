@@ -768,9 +768,8 @@ public class StatusReporter
         List<Map<String,Object>> out = new ArrayList<>();
         DiscoveredTunerModel model = mTunerManager.getDiscoveredTunerModel();
 
-        for(int i = 0; i < model.getRowCount(); i++)
+        for(DiscoveredTuner dt: model.getDiscoveredTuners())
         {
-            DiscoveredTuner dt = model.getDiscoveredTuner(i);
             if(dt == null)
             {
                 continue;
@@ -980,9 +979,8 @@ public class StatusReporter
         List<Map<String,Object>> out = new ArrayList<>();
         ChannelMetadataModel model = mChannelProcessingManager.getChannelMetadataModel();
 
-        for(int row = 0; row < model.getRowCount(); row++)
+        for(ChannelMetadata md: model.getChannelMetadata())
         {
-            ChannelMetadata md = model.getChannelMetadata(row);
             if(md == null)
             {
                 continue;
@@ -2365,8 +2363,8 @@ public class StatusReporter
             throw new Exception("the channel needs a name");
         }
         Channel channel = onFxThread(() -> {
-            Channel c = io.github.dsheirer.gui.playlist.radioreference.FrequencyEditor.buildChannel(mdt, hz,
-                str(spec.get("system")), str(spec.get("site")), str(spec.get("name")));
+            Channel c = io.github.dsheirer.gui.playlist.radioreference.RadioReferenceChannelFactory.conventional(mdt, hz,
+                str(spec.get("system")), str(spec.get("site")), str(spec.get("name")), true);
             if(c != null)
             {
                 mChannelModel.addChannel(c);
@@ -5365,9 +5363,8 @@ public class StatusReporter
     private DiscoveredTuner findTuner(String id) throws Exception
     {
         DiscoveredTunerModel model = mTunerManager.getDiscoveredTunerModel();
-        for(int i = 0; i < model.getRowCount(); i++)
+        for(DiscoveredTuner dt: model.getDiscoveredTuners())
         {
-            DiscoveredTuner dt = model.getDiscoveredTuner(i);
             if(dt != null && dt.getId().equals(id))
             {
                 return dt;
