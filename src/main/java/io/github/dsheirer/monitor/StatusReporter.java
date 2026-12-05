@@ -3936,6 +3936,7 @@ public class StatusReporter
                 }
             }
         }
+        clearIfDoNotFollow(alias);
         if(isNew)
         {
             mAliasModel.addAliasList(list);
@@ -4033,6 +4034,21 @@ public class StatusReporter
             (missing > 0 ? " - " + missing + " not found (changed in SDR-Trunk since the list was read)" : "") + " (saved)";
     }
 
+    /**
+     * Rod build: like SDR-Trunk's alias editor - an alias set to Do Not Follow is never played, recorded or streamed,
+     * so Listen, Record, its streams and stream-as-talkgroup are turned off with it.
+     */
+    private static void clearIfDoNotFollow(Alias alias)
+    {
+        if(alias != null && alias.isDoNotFollow())
+        {
+            alias.setCallPriority(Priority.DO_NOT_MONITOR);
+            alias.setRecordable(false);
+            alias.removeAllBroadcastChannels();
+            alias.setStreamTalkgroupAlias(null);
+        }
+    }
+
     private Alias findAlias(String key) throws Exception
     {
         for(Alias alias: new ArrayList<>(mAliasModel.getAliases()))
@@ -4062,7 +4078,7 @@ public class StatusReporter
         if(change.get("skip") instanceof Boolean skip)
         {
             alias.setSkipDecode(skip);
-            done.add("Skip decode " + (skip ? "on" : "off"));
+            done.add("Do Not Follow " + (skip ? "on" : "off") + (skip ? " (Listen, Record and streams off)" : ""));
         }
         if(change.get("stream") instanceof String stream && change.get("on") instanceof Boolean on)
         {
@@ -4087,6 +4103,7 @@ public class StatusReporter
             throw new Exception("nothing to change");
         }
         mPlaylistManager.schedulePlaylistSave();
+        clearIfDoNotFollow(alias);
         return alias.getName() + ": " + String.join(", ", done) + " (saved)";
     }
 
