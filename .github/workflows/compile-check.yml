@@ -1,0 +1,27 @@
+name: Compile check
+on:
+  push:
+    branches: [ci-check]
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: liberica
+          java-package: 'jdk+fx'
+          java-version: 27
+      - name: Compile
+        run: |
+          set +e
+          ./gradlew compileJava compileTestJava --no-daemon -q -Pjavac.maxerrs=500 > out.txt 2>&1
+          code=$?
+          # GitHub shows at most 10 annotations per step, so pack the errors 25 to an annotation (newline = %0A)
+          grep -E -A2 "\.java:[0-9]+: (error|warning: \[removal\])" out.txt | grep -v "warning" | sed 's#/home/runner/work/sdrtrunk/sdrtrunk/src/main/java/io/github/dsheirer/##' > errs.txt
+          grep -E "error:|FAILURE|What went wrong" -A3 out.txt | head -20 > head.txt
+          split -l 75 errs.txt part_
+          for p in part_*; do [ -f "$p" ] && echo "::error::$(sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g' "$p")"; done
+          [ -s errs.txt ] || echo "::error::$(sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g' head.txt)"
+          grep -c "error:" out.txt
+          exit $code

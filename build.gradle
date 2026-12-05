@@ -559,3 +559,5 @@ tasks.register('runtimeZipOthers', RuntimeZipTask) {rt ->
 
     configure(rt, jvmArgsLinux)
 }
+
+tasks.withType(JavaCompile).configureEach { options.compilerArgs += ["-Xmaxerrs", "1000"] }
