@@ -131,38 +131,6 @@ public class AudioSegment implements Listener<IdentifierUpdateNotification>
         return mTunerName;
     }
 
-    private int mVoiceFrames;
-    private int mBadVoiceFrames;
-    private long mVoiceBitErrors;
-
-    /**
-     * Rod build: counts one voice frame for this call's quality figure
-     */
-    public void addVoiceFrameQuality(boolean bad, int bitErrors)
-    {
-        mVoiceFrames++;
-        if(bad)
-        {
-            mBadVoiceFrames++;
-        }
-        mVoiceBitErrors += bitErrors;
-    }
-
-    public int getVoiceFrames()
-    {
-        return mVoiceFrames;
-    }
-
-    public int getBadVoiceFrames()
-    {
-        return mBadVoiceFrames;
-    }
-
-    public long getVoiceBitErrors()
-    {
-        return mVoiceBitErrors;
-    }
-
     //Rod build: why the call ended - channel state it changed to, last message received, ms since last voice frame
     private volatile String mEndState;
     private volatile String mEndLastMessage;
@@ -609,6 +577,14 @@ public class AudioSegment implements Listener<IdentifierUpdateNotification>
     public int getVoiceFrameCount()
     {
         return mVoiceFrames.get();
+    }
+
+    /**
+     * Rod build: voice frames with at most one c0 bit error (the frames getVoiceQuality() counts as clean)
+     */
+    public int getCleanVoiceFrameCount()
+    {
+        return mCleanVoiceFrames.get();
     }
 
     /**

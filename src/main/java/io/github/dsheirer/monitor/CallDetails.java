@@ -301,13 +301,14 @@ public class CallDetails
                 d.put("network", network);
             }
 
-            //Voice quality (P25 Phase 1): frames, frames the codec had to repeat or mute, bit errors found
-            if(segment.getVoiceFrames() > 0)
+            //Voice quality (P25, DMR, TETRA - Dennis's measure): voice frames, frames with more than one c0 bit error,
+            //and the percent of clean frames
+            if(segment.getVoiceFrameCount() > 0)
             {
                 Map<String,Object> voice = new LinkedHashMap<>();
-                voice.put("frames", segment.getVoiceFrames());
-                voice.put("bad", segment.getBadVoiceFrames());
-                voice.put("bits", segment.getVoiceBitErrors());
+                voice.put("frames", segment.getVoiceFrameCount());
+                voice.put("bad", segment.getVoiceFrameCount() - segment.getCleanVoiceFrameCount());
+                voice.put("quality", segment.getVoiceQuality());
                 d.put("voice", voice);
             }
 
