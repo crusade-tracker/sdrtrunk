@@ -894,19 +894,8 @@ public class StatusReporter
 
     private List<Map<String,Object>> channels() throws Exception
     {
-        //The metadata model is changed on the Swing thread - read it there so the list can't change under us
-        CompletableFuture<List<Map<String,Object>>> future = new CompletableFuture<>();
-        EventQueue.invokeLater(() -> {
-            try
-            {
-                future.complete(readChannels());
-            }
-            catch(Throwable t)
-            {
-                future.completeExceptionally(t);
-            }
-        });
-        return future.get(3, TimeUnit.SECONDS);
+        //The metadata model hands out a snapshot of its list (synchronized), so it's read on the report thread
+        return readChannels();
     }
 
     // ---------------------------------------------------------------- decode rate
@@ -1311,34 +1300,16 @@ public class StatusReporter
 
     private String runCommand(String action, String target, Object value) throws Exception
     {
-        //Tuner changes update Swing tables through their listeners - do them on the Swing thread like the Tuners tab does
+        //Tuner changes: on the JavaFX thread, like the Tuners tab (directly when there's no window)
         if(action.startsWith("tuner_"))
         {
-            CompletableFuture<String> future = new CompletableFuture<>();
-            EventQueue.invokeLater(() -> {
-                try
-                {
-                    future.complete(runAction(action, target, value));
-                }
-                catch(Throwable t)
-                {
-                    future.completeExceptionally(t);
-                }
-            });
-            try
+            String message = onFxThread(() -> runAction(action, target, value));
+            if(("tuner_enable".equals(action) && message.endsWith(" enabled")) ||
+               ("tuner_restart".equals(action) && message.contains(" restarted")))
             {
-                String message = future.get(30, TimeUnit.SECONDS);
-                if(("tuner_enable".equals(action) && message.endsWith(" enabled")) ||
-                   ("tuner_restart".equals(action) && message.contains(" restarted")))
-                {
-                    message += restartTunerChannels(target);
-                }
-                return message;
+                message += restartTunerChannels(target);
             }
-            catch(java.util.concurrent.ExecutionException ee)
-            {
-                throw ee.getCause() instanceof Exception ex ? ex : new Exception(ee.getCause());
-            }
+            return message;
         }
         return runAction(action, target, value);
     }
