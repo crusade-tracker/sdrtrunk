@@ -22,6 +22,7 @@ package io.github.dsheirer.channel.metadata;
 
 public enum ChannelMetadataField
 {
+    CONFIGURATION_ALIAS_LIST,
     CONFIGURATION_CHANNEL,
     CONFIGURATION_FREQUENCY,
     CONFIGURATION_SITE,
@@ -29,6 +30,7 @@ public enum ChannelMetadataField
     DECODER_CHANNEL_NAME,
     DECODER_STATE,
     DECODER_TYPE,
+    SIGNAL_LEVEL,
     USER_FROM,
     USER_TO;
 }

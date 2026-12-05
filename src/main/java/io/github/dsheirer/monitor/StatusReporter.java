@@ -143,7 +143,7 @@ public class StatusReporter
     private static final int MAX_EVENTS = 300;
     private String mLastProblem;
     //Radio Reference (scanner admin's Radio Reference section): same login and lookups as SDR-Trunk's own tab
-    private final io.github.dsheirer.preference.UserPreferences mUserPreferences;
+    private final io.github.dsheirer.settings.Settings mUserPreferences;
     //Rod 045: baseband recordings started from the admin page - tuner id -> {file, size so far}
     private final Map<String,String[]> mTunerRecordings = new java.util.concurrent.ConcurrentHashMap<>();
     private io.github.dsheirer.gui.playlist.radioreference.RadioReferenceDecoder mRRDecoder;
@@ -155,7 +155,7 @@ public class StatusReporter
     });
 
     public StatusReporter(TunerManager tunerManager, PlaylistManager playlistManager,
-                          io.github.dsheirer.preference.UserPreferences userPreferences)
+                          io.github.dsheirer.settings.Settings userPreferences)
     {
         mUserPreferences = userPreferences;
         mTunerManager = tunerManager;
@@ -286,8 +286,8 @@ public class StatusReporter
 
             //Rod build: calls not followed because the talkgroup has no alias (channel follows aliased talkgroups only) -
             //seen on the control channel; listed with the talkgroups that don't reach the scanner
-            if(kind == null && event.getDetails() != null &&
-                event.getDetails().startsWith(io.github.dsheirer.module.decode.p25.P25TrafficChannelManager.IGNORED_NO_ALIAS))
+            if(kind == null && event.getDetails() != null && event.getDetails().contains("IGNORED") &&
+                event.getDetails().contains(io.github.dsheirer.module.decode.p25.P25TrafficChannelManager.IGNORE_NO_ALIAS))
             {
                 if(mSeenEvents.add(event))
                 {
@@ -296,10 +296,9 @@ public class StatusReporter
                 return;
             }
 
-            //Calls this build skipped for Do Not Monitor arrive as normal call events with an IGNORED note
-            if(kind == null && event.getDetails() != null &&
-                (event.getDetails().startsWith(io.github.dsheirer.module.decode.p25.P25TrafficChannelManager.IGNORED_DO_NOT_MONITOR) ||
-                 event.getDetails().startsWith(io.github.dsheirer.module.decode.p25.P25TrafficChannelManager.IGNORED_SKIP_DECODE)))
+            //Calls not followed for Do Not Follow (was Skip Decode) arrive as normal call events with an IGNORED note
+            if(kind == null && event.getDetails() != null && event.getDetails().contains("IGNORED") &&
+                event.getDetails().contains(io.github.dsheirer.module.decode.p25.P25TrafficChannelManager.IGNORE_DO_NOT_FOLLOW))
             {
                 kind = "do_not_monitor";
             }
@@ -645,8 +644,7 @@ public class StatusReporter
             {
                 features.add("spectrum_switch");
                 Map<String,Object> spectrum = new LinkedHashMap<>();
-                spectrum.put("enabled", io.github.dsheirer.properties.SystemProperties.getInstance()
-                    .get(io.github.dsheirer.spectrum.SpectralDisplayPanel.SPECTRAL_DISPLAY_ENABLED, true));
+                spectrum.put("enabled", io.github.dsheirer.gui.spectrum.MainSpectralDisplay.isTunerEnabled());
                 try
                 {
                     spectrum.put("showing", spectrumTuner.get());
@@ -1358,8 +1356,7 @@ public class StatusReporter
                 }
                 boolean on = "on".equalsIgnoreCase(String.valueOf(value));
                 DiscoveredTunerModel model = mTunerManager.getDiscoveredTunerModel();
-                io.github.dsheirer.properties.SystemProperties.getInstance()
-                    .set(io.github.dsheirer.spectrum.SpectralDisplayPanel.SPECTRAL_DISPLAY_ENABLED, on);
+                io.github.dsheirer.gui.spectrum.MainSpectralDisplay.setTunerEnabled(on);
                 if(!on)
                 {
                     model.broadcast(new io.github.dsheirer.source.tuner.TunerEvent(null,
@@ -1979,7 +1976,7 @@ public class StatusReporter
         String user = rr.userNameProperty().get();
         if(user == null || user.isEmpty())
         {
-            io.github.dsheirer.preference.radioreference.RadioReferencePreference pref = mUserPreferences.getRadioReferencePreference();
+            io.github.dsheirer.settings.radioreference.RadioReferenceSettings pref = mUserPreferences.getRadioReferenceSettings();
             if(!pref.hasStoredCredentials() || pref.getAuthorizationInformation() == null)
             {
                 throw new Exception("No Radio Reference login is stored in SDR-Trunk - open Playlist Editor > Radio Reference, " +
@@ -1994,7 +1991,7 @@ public class StatusReporter
     {
         io.github.dsheirer.service.radioreference.RadioReference rr = mPlaylistManager.getRadioReference();
         io.github.dsheirer.rrapi.RadioReferenceService service = rrService();
-        io.github.dsheirer.preference.radioreference.RadioReferencePreference pref = mUserPreferences.getRadioReferencePreference();
+        io.github.dsheirer.settings.radioreference.RadioReferenceSettings pref = mUserPreferences.getRadioReferenceSettings();
         io.github.dsheirer.gui.playlist.radioreference.RadioReferenceDecoder decoder = rrDecoder(service);
         String[] parts = (target == null ? "" : target).split("\\|", -1);
 
@@ -3080,7 +3077,7 @@ public class StatusReporter
 
     private Map<String,Object> callManagementReport()
     {
-        io.github.dsheirer.preference.duplicate.CallManagementPreference p = mUserPreferences.getCallManagementPreference();
+        io.github.dsheirer.settings.duplicate.CallManagementSettings p = mUserPreferences.getCallManagementSettings();
         Map<String,Object> m = new LinkedHashMap<>();
         m.put("byTalkgroup", p.isDuplicateCallDetectionByTalkgroupEnabled());
         m.put("byRadio", p.isDuplicateCallDetectionByRadioEnabled());
@@ -3094,7 +3091,7 @@ public class StatusReporter
 
     private String callManagementApply(Map<String,Object> v) throws Exception
     {
-        io.github.dsheirer.preference.duplicate.CallManagementPreference p = mUserPreferences.getCallManagementPreference();
+        io.github.dsheirer.settings.duplicate.CallManagementSettings p = mUserPreferences.getCallManagementSettings();
         List<String> done = new ArrayList<>();
         if(v.get("byTalkgroup") instanceof Boolean b)
         {

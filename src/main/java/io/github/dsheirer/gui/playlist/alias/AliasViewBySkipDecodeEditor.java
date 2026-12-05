@@ -89,7 +89,7 @@ public class AliasViewBySkipDecodeEditor extends VBox
         VBox selectedBox = new VBox();
         selectedBox.setMaxHeight(Double.MAX_VALUE);
         VBox.setVgrow(getRecordAliasTableView(), Priority.ALWAYS);
-        selectedBox.getChildren().addAll(new Label("Skip Decode"), getRecordAliasTableView());
+        selectedBox.getChildren().addAll(new Label("Do Not Follow"), getRecordAliasTableView());
 
         HBox listsBox = new HBox();
         listsBox.setMaxHeight(Double.MAX_VALUE);
@@ -284,7 +284,7 @@ public class AliasViewBySkipDecodeEditor extends VBox
             groupColumn.setCellValueFactory(new PropertyValueFactory<>("group"));
 
             mRecordAliasTableView.getColumns().addAll(nameColumn, groupColumn);
-            mRecordAliasTableView.setPlaceholder(new Label("No Skip Decode aliases"));
+            mRecordAliasTableView.setPlaceholder(new Label("No Do Not Follow aliases"));
             mRecordAliasTableView.getSelectionModel().getSelectedItems().addListener((ListChangeListener<Alias>)c -> {
                 int selectedCount = mRecordAliasTableView.getSelectionModel().getSelectedItems().size();
                 getRemoveButton().setDisable(selectedCount != 1);

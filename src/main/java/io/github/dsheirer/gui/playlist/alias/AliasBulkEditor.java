@@ -163,7 +163,7 @@ public class AliasBulkEditor extends Editor<List<Alias>>
         gridPane.getChildren().add(getApplyRecordButton());
 
         //Rod build: Skip Decode for all selected aliases
-        Label skipDecodeLabel = new Label("Skip Decode");
+        Label skipDecodeLabel = new Label("Do Not Follow");
         GridPane.setHalignment(skipDecodeLabel, HPos.RIGHT);
         GridPane.setConstraints(skipDecodeLabel, 0, ++row);
         gridPane.getChildren().add(skipDecodeLabel);

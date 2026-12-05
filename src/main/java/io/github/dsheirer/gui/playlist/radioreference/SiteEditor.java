@@ -19,6 +19,8 @@
 
 package io.github.dsheirer.gui.playlist.radioreference;
 
+import com.google.common.eventbus.Subscribe;
+import io.github.dsheirer.alias.AliasListConfiguration;
 import io.github.dsheirer.alias.AliasModel;
 import io.github.dsheirer.controller.channel.Channel;
 import io.github.dsheirer.eventbus.MyEventBus;
@@ -38,13 +40,15 @@ import io.github.dsheirer.module.decode.p25.phase1.Modulation;
 import io.github.dsheirer.module.decode.p25.phase2.DecodeConfigP25Phase2;
 import io.github.dsheirer.module.decode.p25.phase2.enumeration.ScrambleParameters;
 import io.github.dsheirer.playlist.PlaylistManager;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.rrapi.type.Flavor;
 import io.github.dsheirer.rrapi.type.RadioNetwork;
 import io.github.dsheirer.rrapi.type.Site;
 import io.github.dsheirer.rrapi.type.SiteFrequency;
 import io.github.dsheirer.rrapi.type.System;
 import io.github.dsheirer.rrapi.type.SystemInformation;
+import io.github.dsheirer.service.radioreference.AliasListSynchronizer;
+import io.github.dsheirer.settings.SettingsType;
 import io.github.dsheirer.source.config.SourceConfigTuner;
 import io.github.dsheirer.source.config.SourceConfigTunerMultipleFrequency;
 import java.text.DecimalFormat;
@@ -57,6 +61,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Predicate;
 import javafx.animation.RotateTransition;
+import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.value.ObservableValue;
@@ -77,6 +82,7 @@ import javafx.scene.control.TextField;
 import javafx.scene.control.TextFormatter;
 import javafx.scene.control.TextInputDialog;
 import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
 import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
@@ -98,7 +104,7 @@ public class SiteEditor extends GridPane
     private static final String TOGGLE_BUTTON_P25_VOICE = "All P25 Voice";
     private static final String PHASE_2_FLAVOR = "Phase II";
 
-    private UserPreferences mUserPreferences;
+    private Settings mSettings;
     private PlaylistManager mPlaylistManager;
     private TableView<SiteFrequency> mSiteFrequencyTableView;
     private TableColumn<SiteFrequency,String> mTypeColumn;
@@ -122,15 +128,17 @@ public class SiteEditor extends GridPane
     private SystemInformation mCurrentSystemInformation;
     private ComboBox mAliasListNameComboBox;
     private Button mNewAliasListButton;
+    private Button mNewSystemAliasListButton;
     private Label mP25ControlLabel;
     private SegmentedButton mP25ControlSegmentedButton;
     private ToggleButton mFdmaControlToggleButton;
     private ToggleButton mTdmaControlToggleButton;
 
-    public SiteEditor(UserPreferences userPreferences, PlaylistManager playlistManager)
+    public SiteEditor(Settings settings, PlaylistManager playlistManager)
     {
-        mUserPreferences = userPreferences;
+        mSettings = settings;
         mPlaylistManager = playlistManager;
+        MyEventBus.getGlobalEventBus().register(this);
 
         setMaxHeight(Double.MAX_VALUE);
         setHgap(5.0);
@@ -224,8 +232,12 @@ public class SiteEditor extends GridPane
         GridPane.setHgrow(getAliasListNameComboBox(), Priority.ALWAYS);
         getChildren().add(getAliasListNameComboBox());
 
-        GridPane.setConstraints(getNewAliasListButton(), 2, ++row);
-        getChildren().add(getNewAliasListButton());
+        HBox aliasListButtonsBox = new HBox();
+        aliasListButtonsBox.setAlignment(Pos.CENTER_LEFT);
+        aliasListButtonsBox.setSpacing(10);
+        aliasListButtonsBox.getChildren().addAll(getNewSystemAliasListButton(), getNewAliasListButton());
+        GridPane.setConstraints(aliasListButtonsBox, 2, ++row);
+        getChildren().add(aliasListButtonsBox);
 
         HBox createBox = new HBox();
         createBox.setAlignment(Pos.CENTER_LEFT);
@@ -249,118 +261,7 @@ public class SiteEditor extends GridPane
      */
     private DecodeConfiguration getDecodeConfiguration(DecoderType decoderType, Site site, SystemInformation systemInformation)
     {
-        if(decoderType == null)
-        {
-            return null;
-        }
-
-        switch(decoderType)
-        {
-            case DMR:
-                DecodeConfigDMR dmr = new DecodeConfigDMR();
-                List<TimeslotFrequency> timeslotFrequencies = mRadioReferenceDecoder
-                    .getTimeslotFrequencies(systemInformation, site);
-                dmr.setTimeslotMap(timeslotFrequencies);
-                return dmr;
-            case NXDN:
-                Flavor flavor = mRadioReferenceDecoder.getFlavor(systemInformation);
-
-                TransmissionMode mode = TransmissionMode.M4800;
-
-                /**
-                 * 9600 bps Flavors
-                 * ----------------------------
-                 * 29 - NEXEDGE 9600
-                 * 45 - Conventional Networked
-                 *
-                 * 4800 bps Flavors
-                 * ---------------------------
-                 * 11 - Narrowband Networked
-                 * 42 - NEXEDGE 4800
-                 * 44 - Icom IDAS Type C
-                 *
-                 * Type-D (also 4800 bps)  Flavors
-                 * ---------------------------
-                 * 36 - Icom IDAS Type D
-                 * 47 - Kenwood Type D
-                 */
-                mode = switch(flavor.getName())
-                {
-                    case "NEXEDGE 9600", "Conventional Networked" -> TransmissionMode.M9600;
-                    case "Icom IDAS Type D", "Kenwood Type D" -> TransmissionMode.TYPE_D;
-                    default -> TransmissionMode.M4800;
-                };
-
-                DecodeConfigNXDN nxdn = new DecodeConfigNXDN(mode);
-                List<ChannelFrequency> channelMap = mRadioReferenceDecoder.getChannelMap(systemInformation, site);
-                nxdn.setChannelMap(channelMap);
-                return nxdn;
-            case P25_PHASE1:
-                DecodeConfiguration p1config = DecoderFactory.getDecodeConfiguration(decoderType);
-
-                if(mRadioReferenceDecoder.isLSM(site))
-                {
-                    if(p1config instanceof DecodeConfigP25Phase1)
-                    {
-                        ((DecodeConfigP25Phase1)p1config).setModulation(Modulation.CQPSK);
-                    }
-                }
-                return p1config;
-            case P25_PHASE2:
-                DecodeConfigP25Phase2 config = new DecodeConfigP25Phase2();
-
-                int nac = 0;
-
-                if(site != null && site.getNac() != null)
-                {
-                    try
-                    {
-                        nac = Integer.parseInt(site.getNac(), 16);
-                    }
-                    catch(Exception e)
-                    {
-                        //Do nothing
-                    }
-                }
-
-                int wacn = 0;
-                int system = 0;
-
-                if(systemInformation != null && systemInformation.getRadioNetworks() != null &&
-                    !systemInformation.getRadioNetworks().isEmpty())
-                {
-                    RadioNetwork radioNetwork = systemInformation.getRadioNetworks().get(0);
-
-                    if(radioNetwork.getWacn() != null)
-                    {
-                        try
-                        {
-                            wacn = Integer.parseInt(radioNetwork.getWacn(), 16);
-                        }
-                        catch(Exception e)
-                        {
-                            //Do nothing
-                        }
-                    }
-
-                    if(radioNetwork.getSystemId() != null)
-                    {
-                        try
-                        {
-                            system = Integer.parseInt(radioNetwork.getSystemId(), 16);
-                        }
-                        catch(Exception e)
-                        {
-                            //Do nothing
-                        }
-                    }
-                }
-
-                config.setScrambleParameters(new ScrambleParameters(wacn, system, nac));
-                return config;
-            default:
-                return DecoderFactory.getDecodeConfiguration(decoderType);
-        }
+        return mRadioReferenceDecoder.getDecodeConfiguration(decoderType, site, systemInformation);
     }
 
     /**
@@ -391,6 +292,21 @@ public class SiteEditor extends GridPane
         getGoToChannelEditorCheckBox().setDisable(disable || !supported);
         getAliasListNameComboBox().setDisable(disable || !supported);
         getNewAliasListButton().setDisable(disable || !supported);
+        getNewSystemAliasListButton().setDisable(disable || !supported || system == null);
+
+        //Select the auto-updating alias list that tracks this site's system, if there is one.  Otherwise, clear the
+        //selection so that the user doesn't inadvertently reuse an alias list selected for a previous system.
+        String trackingAliasList = system != null ?
+            mPlaylistManager.getAliasModel().getAliasListNameTracking(system.getSystemId()) : null;
+
+        if(trackingAliasList != null)
+        {
+            getAliasListNameComboBox().getSelectionModel().select(trackingAliasList);
+        }
+        else
+        {
+            getAliasListNameComboBox().getSelectionModel().clearSelection();
+        }
 
         getCreateChannelConfigurationButton().setVisible(false);
         getGoToChannelEditorCheckBox().setVisible(false);
@@ -623,7 +539,7 @@ public class SiteEditor extends GridPane
             if(controls.size() == 1)
             {
                 SourceConfigTuner sourceConfigTuner = new SourceConfigTuner();
-                sourceConfigTuner.setFrequency((long)(controls.get(0).getFrequency() * 1E6));
+                sourceConfigTuner.setFrequency(controls.get(0).getFrequencyHz());
                 channel.setSourceConfiguration(sourceConfigTuner);
             }
             else
@@ -632,7 +548,7 @@ public class SiteEditor extends GridPane
 
                 for(SiteFrequency control: controls)
                 {
-                    sourceConfig.addFrequency((long)(control.getFrequency() * 1E6));
+                    sourceConfig.addFrequency(control.getFrequencyHz());
                 }
 
                 channel.setSourceConfiguration(sourceConfig);
@@ -858,7 +774,7 @@ public class SiteEditor extends GridPane
 
     private static long getFrequency(SiteFrequency siteFrequency)
     {
-        return (long)(siteFrequency.getFrequency() * 1E6);
+        return siteFrequency.getFrequencyHz();
     }
 
     /**
@@ -965,11 +881,13 @@ public class SiteEditor extends GridPane
     {
         if(mNewAliasListButton == null)
         {
-            mNewAliasListButton = new Button("New Alias List");
+            mNewAliasListButton = new Button("New Static Alias List");
+            mNewAliasListButton.setTooltip(new Tooltip("Create an empty alias list.  Aliases are not imported or " +
+                "updated from Radio Reference."));
             mNewAliasListButton.setDisable(true);
             mNewAliasListButton.setOnAction(event -> {
                 TextInputDialog dialog = new TextInputDialog();
-                dialog.setTitle("Create New Alias List");
+                dialog.setTitle("Create Static Alias List");
                 dialog.setHeaderText("Please enter an alias list name (max 25 chars).");
                 dialog.setContentText("Name:");
                 dialog.getEditor().setTextFormatter(new TextFormatter<String>(new MaxLengthUnaryOperator(25)));
@@ -989,6 +907,97 @@ public class SiteEditor extends GridPane
         }
 
         return mNewAliasListButton;
+    }
+
+    /**
+     * Button to create an alias list that tracks the talkgroups of the current system on Radio Reference.
+     */
+    private Button getNewSystemAliasListButton()
+    {
+        if(mNewSystemAliasListButton == null)
+        {
+            mNewSystemAliasListButton = new Button("New Auto-Updating Alias List");
+            mNewSystemAliasListButton.setTooltip(new Tooltip("Create an alias list with the system's talkgroups " +
+                "that continuously checks Radio Reference and automatically adds or updates talkgroup aliases"));
+            mNewSystemAliasListButton.setDisable(true);
+            mNewSystemAliasListButton.setOnAction(event -> createSystemAliasList());
+        }
+
+        return mNewSystemAliasListButton;
+    }
+
+    /**
+     * Prompts for a name and creates an alias list that tracks the current system, then imports the talkgroups.
+     */
+    private void createSystemAliasList()
+    {
+        if(mCurrentSystem == null)
+        {
+            return;
+        }
+
+        String systemName = mCurrentSystem.getName() != null ? mCurrentSystem.getName().trim() : "";
+
+        if(systemName.length() > 25)
+        {
+            systemName = systemName.substring(0, 25).trim();
+        }
+
+        TextInputDialog dialog = new TextInputDialog(systemName);
+        dialog.setTitle("Create Auto-Updating Alias List");
+        dialog.setHeaderText("Create an alias list that tracks the talkgroups for " + mCurrentSystem.getName() +
+            ".\nPlease enter an alias list name (max 25 chars).");
+        dialog.setContentText("Name:");
+        dialog.getEditor().setTextFormatter(new TextFormatter<String>(new MaxLengthUnaryOperator(25)));
+        dialog.initOwner(getNewSystemAliasListButton().getScene().getWindow());
+        Optional<String> result = dialog.showAndWait();
+
+        if(result.isEmpty() || result.get().trim().isEmpty())
+        {
+            return;
+        }
+
+        String name = result.get().trim();
+        AliasModel aliasModel = mPlaylistManager.getAliasModel();
+
+        if(name.equals(AliasModel.NO_ALIAS_LIST) || aliasModel.aliasListNames().contains(name))
+        {
+            Alert alert = new Alert(Alert.AlertType.ERROR, "An alias list named [" + name +
+                "] already exists.  Please choose another name.", ButtonType.OK);
+            alert.setTitle("Create Auto-Updating Alias List");
+            alert.setHeaderText("Alias List Exists");
+            alert.initOwner(getNewSystemAliasListButton().getScene().getWindow());
+            alert.showAndWait();
+            return;
+        }
+
+        AliasListConfiguration configuration = aliasModel.getOrCreateAliasListConfiguration(name);
+        configuration.track(mCurrentSystem.getSystemId(), mCurrentSystem.getName());
+        configuration.setAutoUpdate(true);
+        getAliasListNameComboBox().getSelectionModel().select(name);
+
+        getNewSystemAliasListButton().setDisable(true);
+
+        mPlaylistManager.getAliasListSynchronizer().refresh(configuration)
+            .whenComplete((syncResult, throwable) -> Platform.runLater(() -> {
+                getNewSystemAliasListButton().setDisable(mCurrentSystem == null);
+
+                if(throwable != null)
+                {
+                    Alert alert = new Alert(Alert.AlertType.ERROR, "Alias list [" + name + "] was created, but the " +
+                        "talkgroups couldn't be imported from Radio Reference.  Use Refresh Now in the Aliases tab " +
+                        "to try again.\n\n" + AliasListSynchronizer.getMessage(throwable), ButtonType.OK);
+                    alert.setTitle("Create Auto-Updating Alias List");
+                    alert.setHeaderText("Talkgroup Import Failed");
+
+                    if(getScene() != null)
+                    {
+                        alert.initOwner(getScene().getWindow());
+                    }
+
+                    alert.show();
+                }
+            }));
     }
 
     private Label getProtocolNotSupportedLabel()
@@ -1233,10 +1242,10 @@ public class SiteEditor extends GridPane
             mGoToChannelEditorCheckBox = new CheckBox("Go To Channel Editor");
             mGoToChannelEditorCheckBox.setDisable(true);
             mGoToChannelEditorCheckBox.setVisible(false);
-            mGoToChannelEditorCheckBox.setSelected(mUserPreferences.getRadioReferencePreference()
+            mGoToChannelEditorCheckBox.setSelected(mSettings.getRadioReferenceSettings()
                 .isCreateAndShowChannelEditor());
             mGoToChannelEditorCheckBox.selectedProperty()
-                .addListener((observable, oldValue, newValue) -> mUserPreferences.getRadioReferencePreference()
+                .addListener((observable, oldValue, newValue) -> mSettings.getRadioReferenceSettings()
                     .setCreateAndShowChannelEditor(newValue));
         }
 
@@ -1567,5 +1576,18 @@ public class SiteEditor extends GridPane
             }
         }
         return added;
+    }
+
+    /**
+     * Follows changes to this setting made on the settings dialog's Radio Reference page
+     */
+    @Subscribe
+    public void settingsUpdated(SettingsType settingsType)
+    {
+        if(settingsType == SettingsType.RADIO_REFERENCE)
+        {
+            Platform.runLater(() -> getGoToChannelEditorCheckBox().setSelected(mSettings.getRadioReferenceSettings()
+                .isCreateAndShowChannelEditor()));
+        }
     }
 }

@@ -19,6 +19,7 @@
 package io.github.dsheirer.alias;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlProperty;
 import com.fasterxml.jackson.dataformat.xml.annotation.JacksonXmlRootElement;
@@ -27,6 +28,7 @@ import io.github.dsheirer.alias.id.AliasID;
 import io.github.dsheirer.alias.id.AliasIDType;
 import io.github.dsheirer.alias.id.broadcast.BroadcastChannel;
 import io.github.dsheirer.alias.id.priority.Priority;
+import io.github.dsheirer.alias.id.follow.DoNotFollow;
 import io.github.dsheirer.alias.id.record.Record;
 import io.github.dsheirer.alias.id.talkgroup.StreamAsTalkgroup;
 import java.awt.Color;
@@ -65,8 +67,8 @@ public class Alias
     private BooleanProperty mRecordable = new SimpleBooleanProperty();
     private BooleanProperty mStreamable = new SimpleBooleanProperty();
     private BooleanProperty mOverlap = new SimpleBooleanProperty();
-    //Rod build: don't follow this talkgroup's channel grants at all (no tuner channel, no decoding). Independent of Listen.
-    private BooleanProperty mSkipDecode = new SimpleBooleanProperty();
+    //Rod build: playlists saved by older Rod builds mark Skip Decode as skip_decode="true"; it now loads as Do Not Follow
+    private boolean mLegacySkipDecode = false;
     private IntegerProperty mColor = new SimpleIntegerProperty();
     private IntegerProperty mPriority = new SimpleIntegerProperty(Priority.DEFAULT_PRIORITY);
     private IntegerProperty mNonAudioIdentifierCount = new SimpleIntegerProperty();
@@ -122,26 +124,38 @@ public class Alias
      * Indicates if one or more of the identifiers for this alias overlap with identifiers from another alias
      * within the same alias list.
      */
-    @JsonIgnore
-    public BooleanProperty skipDecodeProperty()
-    {
-        return mSkipDecode;
-    }
-
     /**
-     * Skip decode: P25 trunking doesn't follow channel grants to this talkgroup. Saved as skip_decode="true" on the
-     * alias only when set; stock SDR-Trunk ignores the attribute, so the playlist still opens there.
+     * Rod build: Skip Decode is now Dennis's Do Not Follow (no traffic channel for the talkgroup). Kept under the old
+     * name for the scanner link code.
      */
-    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
-    @JacksonXmlProperty(isAttribute = true, localName = "skip_decode")
+    @JsonIgnore
     public boolean isSkipDecode()
     {
-        return mSkipDecode.get();
+        return isDoNotFollow();
     }
 
     public void setSkipDecode(boolean skipDecode)
     {
-        mSkipDecode.set(skipDecode);
+        setDoNotFollow(skipDecode);
+    }
+
+    /**
+     * Rod build: reads skip_decode="true" from playlists saved by older Rod builds and turns it into Do Not Follow.
+     * Never written - the next playlist save stores the Do Not Follow alias id instead.
+     */
+    @JsonSetter("skip_decode")
+    public void setLegacySkipDecode(boolean skipDecode)
+    {
+        mLegacySkipDecode = skipDecode;
+        applyLegacySkipDecode();
+    }
+
+    private void applyLegacySkipDecode()
+    {
+        if(mLegacySkipDecode && !isDoNotFollow())
+        {
+            addAliasID(new DoNotFollow());
+        }
     }
 
     @JsonIgnore
@@ -400,6 +414,8 @@ public class Alias
         {
             addAliasID(aliasID);
         }
+
+        applyLegacySkipDecode();   //Rod build
     }
 
     /**
@@ -628,6 +644,47 @@ public class Alias
     }
 
     /**
+     * Inspects the alias for a do not follow alias id.  Traffic channel managers don't allocate a traffic channel for
+     * channel grants to an alias that is set to do not follow.  Default is false.
+     */
+    @JsonIgnore
+    public boolean isDoNotFollow()
+    {
+        for(AliasID aliasID: mAliasIDs)
+        {
+            if(aliasID instanceof DoNotFollow)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Sets or removes the do not follow alias ID for this alias.
+     */
+    public void setDoNotFollow(boolean doNotFollow)
+    {
+        AliasID doNotFollowID = null;
+
+        for(AliasID aliasID: mAliasIDs)
+        {
+            if(aliasID instanceof DoNotFollow)
+            {
+                doNotFollowID = aliasID;
+            }
+        }
+
+        removeAliasID(doNotFollowID);
+
+        if(doNotFollow)
+        {
+            addAliasID(new DoNotFollow());
+        }
+    }
+
+    /**
      * Inspects the alias for broadcast channel/streamable alias ids.  Default is false;
      */
     @JsonIgnore
@@ -760,6 +817,6 @@ public class Alias
         return (Alias a) -> new Observable[] {a.recordableProperty(), a.streamableProperty(), a.colorProperty(),
             a.aliasListNameProperty(), a.groupProperty(), a.iconNameProperty(), a.nameProperty(), a.aliasIds(),
             a.aliasActions(), a.nonAudioIdentifierCountProperty(), a.overlapProperty(), a.priorityProperty(),
-                a.streamTalkgroupAliasProperty(), a.skipDecodeProperty()};
+                a.streamTalkgroupAliasProperty()};
     }
 }

@@ -29,7 +29,7 @@ import io.github.dsheirer.identifier.MutableIdentifierCollection;
 import io.github.dsheirer.identifier.Role;
 import io.github.dsheirer.identifier.patch.PatchGroup;
 import io.github.dsheirer.identifier.patch.PatchGroupIdentifier;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.record.AudioSegmentRecorder;
 import io.github.dsheirer.record.RecordFormat;
 import io.github.dsheirer.sample.Listener;
@@ -59,7 +59,7 @@ public class AudioStreamingManager implements Listener<AudioSegment>
     private List<AudioSegment> mAudioSegments = new ArrayList<>();
     private Listener<AudioRecording> mAudioRecordingListener;
     private BroadcastFormat mBroadcastFormat;
-    private UserPreferences mUserPreferences;
+    private Settings mSettings;
     private ScheduledFuture<?> mAudioSegmentProcessorFuture;
     private int mNextRecordingNumber = 1;
 
@@ -67,13 +67,13 @@ public class AudioStreamingManager implements Listener<AudioSegment>
      * Constructs an instance
      * @param listener to receive completed audio recordings
      * @param broadcastFormat for temporary recordings
-     * @param userPreferences to manage recording directories
+     * @param settings to manage recording directories
      */
-    public AudioStreamingManager(Listener<AudioRecording> listener, BroadcastFormat broadcastFormat, UserPreferences userPreferences)
+    public AudioStreamingManager(Listener<AudioRecording> listener, BroadcastFormat broadcastFormat, Settings settings)
     {
         mAudioRecordingListener = listener;
         mBroadcastFormat = broadcastFormat;
-        mUserPreferences = userPreferences;
+        mSettings = settings;
     }
 
     /**
@@ -136,7 +136,7 @@ public class AudioStreamingManager implements Listener<AudioSegment>
         {
             audioSegment = it.next();
 
-            if(audioSegment.isDuplicate() && mUserPreferences.getCallManagementPreference().isDuplicateStreamingSuppressionEnabled())
+            if(audioSegment.isDuplicate() && mSettings.getCallManagementSettings().isDuplicateStreamingSuppressionEnabled())
             {
                 it.remove();
                 audioSegment.decrementConsumerCount();
@@ -150,62 +150,69 @@ public class AudioStreamingManager implements Listener<AudioSegment>
                 {
                     io.github.dsheirer.monitor.SkippedAudio.note(audioSegment);
                 }
-                else if(mAudioRecordingListener != null && audioSegment.hasBroadcastChannels())
+                else if(mAudioRecordingListener != null)
                 {
-                    IdentifierCollection identifiers =
-                            new IdentifierCollection(audioSegment.getIdentifierCollection().getIdentifiers());
+                    //Broadcast channels are compiled dynamically from the segment's current identifiers, so a channel
+                    //left behind by a previous talkgroup is never present here.  Compute once and reuse below.
+                    Set<BroadcastChannel> broadcastChannels = audioSegment.getBroadcastChannels();
 
-                    if(identifiers.getToIdentifier() instanceof PatchGroupIdentifier patchGroupIdentifier)
+                    if(!broadcastChannels.isEmpty())
                     {
-                        if(mUserPreferences.getCallManagementPreference()
-                                .getPatchGroupStreamingOption() == PatchGroupStreamingOption.TALKGROUPS)
+                        IdentifierCollection identifiers =
+                                new IdentifierCollection(audioSegment.getIdentifierCollection().getIdentifiers());
+
+                        if(identifiers.getToIdentifier() instanceof PatchGroupIdentifier patchGroupIdentifier)
                         {
-                            //Decompose the patch group into the individual (patched) talkgroups and process the audio
-                            //segment for each patched talkgroup.
-                            PatchGroup patchGroup = patchGroupIdentifier.getValue();
-
-                            List<Identifier> ids = new ArrayList<>();
-                            ids.addAll(patchGroup.getPatchedTalkgroupIdentifiers());
-                            ids.addAll(patchGroup.getPatchedRadioIdentifiers());
-
-                            //If there are no patched radios/talkgroups, override user preference and stream as a patch group
-                            if(ids.isEmpty() || audioSegment.getAliasList() == null)
+                            if(mSettings.getCallManagementSettings()
+                                    .getPatchGroupStreamingOption() == PatchGroupStreamingOption.TALKGROUPS)
                             {
-                                processAudioSegment(audioSegment, identifiers, audioSegment.getBroadcastChannels());
+                                //Decompose the patch group into the individual (patched) talkgroups and process the
+                                //audio segment for each patched talkgroup.
+                                PatchGroup patchGroup = patchGroupIdentifier.getValue();
+
+                                List<Identifier> ids = new ArrayList<>();
+                                ids.addAll(patchGroup.getPatchedTalkgroupIdentifiers());
+                                ids.addAll(patchGroup.getPatchedRadioIdentifiers());
+
+                                //If there are no patched radios/talkgroups, override user preference and stream as a patch group
+                                if(ids.isEmpty() || audioSegment.getAliasList() == null)
+                                {
+                                    processAudioSegment(audioSegment, identifiers, broadcastChannels);
+                                }
+                                else
+                                {
+                                    AliasList aliasList = audioSegment.getAliasList();
+
+                                    for(Identifier identifier: ids)
+                                    {
+                                        List<Alias> aliases = aliasList.getAliases(identifier);
+                                        Set<BroadcastChannel> patchedChannels = new HashSet<>();
+                                        for(Alias alias: aliases)
+                                        {
+                                            patchedChannels.addAll(alias.getBroadcastChannels());
+                                        }
+
+                                        if(!patchedChannels.isEmpty())
+                                        {
+                                            MutableIdentifierCollection decomposedIdentifiers =
+                                                    new MutableIdentifierCollection(identifiers.getIdentifiers());
+                                            //Remove patch group TO identifier & replace with the patched talkgroup/radio
+                                            decomposedIdentifiers.remove(Role.TO);
+                                            decomposedIdentifiers.update(identifier);
+                                            processAudioSegment(audioSegment, decomposedIdentifiers, patchedChannels);
+                                        }
+                                    }
+                                }
                             }
                             else
                             {
-                                AliasList aliasList = audioSegment.getAliasList();
-
-                                for(Identifier identifier: ids)
-                                {
-                                    List<Alias> aliases = aliasList.getAliases(identifier);
-                                    Set<BroadcastChannel> broadcastChannels = new HashSet<>();
-                                    for(Alias alias: aliases)
-                                    {
-                                        broadcastChannels.addAll(alias.getBroadcastChannels());
-                                    }
-
-                                    if(!broadcastChannels.isEmpty())
-                                    {
-                                        MutableIdentifierCollection decomposedIdentifiers =
-                                                new MutableIdentifierCollection(identifiers.getIdentifiers());
-                                        //Remove patch group TO identifier & replace with the patched talkgroup/radio
-                                        decomposedIdentifiers.remove(Role.TO);
-                                        decomposedIdentifiers.update(identifier);
-                                        processAudioSegment(audioSegment, decomposedIdentifiers, broadcastChannels);
-                                    }
-                                }
+                                processAudioSegment(audioSegment, identifiers, broadcastChannels);
                             }
                         }
                         else
                         {
-                            processAudioSegment(audioSegment, identifiers, audioSegment.getBroadcastChannels());
+                            processAudioSegment(audioSegment, identifiers, broadcastChannels);
                         }
-                    }
-                    else
-                    {
-                        processAudioSegment(audioSegment, identifiers, audioSegment.getBroadcastChannels());
                     }
                 }
 
@@ -236,7 +243,7 @@ public class AudioStreamingManager implements Listener<AudioSegment>
 
         try
         {
-            AudioSegmentRecorder.record(audioSegment, path, RecordFormat.MP3, mUserPreferences, identifierCollection);
+            AudioSegmentRecorder.record(audioSegment, path, RecordFormat.MP3, mSettings, identifierCollection);
 
             AudioRecording audioRecording = new AudioRecording(path, broadcastChannels, identifierCollection,
                     audioSegment.getStartTimestamp(), length);
@@ -270,7 +277,7 @@ public class AudioStreamingManager implements Listener<AudioSegment>
         sb.append(TimeStamp.getLongTimeStamp("_"));
         sb.append(mBroadcastFormat.getFileExtension());
 
-        Path temporaryRecordingPath = mUserPreferences.getDirectoryPreference().getDirectoryStreaming().resolve(sb.toString());
+        Path temporaryRecordingPath = mSettings.getDirectorySettings().getDirectoryStreaming().resolve(sb.toString());
 
         return temporaryRecordingPath;
     }

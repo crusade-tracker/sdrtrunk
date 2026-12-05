@@ -22,22 +22,28 @@ import io.github.dsheirer.alias.Alias;
 import io.github.dsheirer.alias.AliasList;
 import io.github.dsheirer.alias.id.priority.Priority;
 import io.github.dsheirer.channel.IChannelDescriptor;
-import io.github.dsheirer.controller.channel.Channel;
 import io.github.dsheirer.controller.channel.Channel.ChannelType;
-import io.github.dsheirer.controller.channel.ChannelEvent;
+import io.github.dsheirer.controller.channel.Channel;
 import io.github.dsheirer.controller.channel.ChannelEvent.Event;
+import io.github.dsheirer.controller.channel.ChannelEvent;
 import io.github.dsheirer.controller.channel.IChannelEventListener;
 import io.github.dsheirer.controller.channel.IChannelEventProvider;
 import io.github.dsheirer.controller.channel.event.ChannelStartProcessingRequest;
+import io.github.dsheirer.health.CallOutcome;
+import io.github.dsheirer.health.CallTally;
+import io.github.dsheirer.health.HealthRegistry;
 import io.github.dsheirer.identifier.Form;
 import io.github.dsheirer.identifier.Identifier;
+import io.github.dsheirer.identifier.IdentifierClass;
 import io.github.dsheirer.identifier.IdentifierCollection;
 import io.github.dsheirer.identifier.MutableIdentifierCollection;
+import io.github.dsheirer.identifier.Role;
 import io.github.dsheirer.identifier.alias.TalkerAliasManager;
 import io.github.dsheirer.identifier.encryption.EncryptionKeyIdentifier;
 import io.github.dsheirer.identifier.patch.PatchGroup;
 import io.github.dsheirer.identifier.patch.PatchGroupIdentifier;
 import io.github.dsheirer.identifier.patch.PatchGroupPreLoadDataContent;
+import io.github.dsheirer.identifier.radio.RadioIdentifier;
 import io.github.dsheirer.identifier.scramble.ScrambleParameterIdentifier;
 import io.github.dsheirer.identifier.talkgroup.TalkgroupIdentifier;
 import io.github.dsheirer.log.LoggingSuppressor;
@@ -112,10 +118,10 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
     private static final LoggingSuppressor LOGGING_SUPPRESSOR = new LoggingSuppressor(mLog);
     public static final String CHANNEL_START_REJECTED = "CHANNEL START REJECTED";
     public static final String MAX_TRAFFIC_CHANNELS_EXCEEDED = "MAX TRAFFIC CHANNELS EXCEEDED";
-    public static final String IGNORED_DO_NOT_MONITOR = "IGNORED: DO NOT MONITOR";
-    public static final String IGNORED_SKIP_DECODE = "IGNORED: SKIP DECODE";
+    private static final String IGNORE_DATA_CALL = "DATA CALL";
+    public static final String IGNORE_DO_NOT_FOLLOW = "DO NOT FOLLOW";
     //Rod build: channel set to follow aliased talkgroups only, and this talkgroup has no alias
-    public static final String IGNORED_NO_ALIAS = "IGNORED: NO ALIAS";
+    public static final String IGNORE_NO_ALIAS = "NO ALIAS";
     private boolean mFollowAliasedOnly = false;
 
     private Queue<Channel> mAvailablePhase1TrafficChannelQueue = new LinkedTransferQueue<>();
@@ -134,10 +140,11 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
     private Listener<IDecodeEvent> mDecodeEventListener;
     private final TrafficChannelTeardownMonitor mTrafficChannelTeardownMonitor = new TrafficChannelTeardownMonitor();
     private final Channel mParentChannel;
+    private CallTally mCallTally;
     private ScrambleParameters mPhase2ScrambleParameters;
     private Listener<IMessage> mMessageListener;
     private boolean mIgnoreDataCalls;
-    private AliasList mAliasList;
+    private boolean mIgnoreEncryptedCalls;
     //Used only for data calls
     private final DecodeEventDuplicateDetector mDuplicateDetector = new DecodeEventDuplicateDetector();
     private final TalkerAliasManager mTalkerAliasManager = new TalkerAliasManager();
@@ -157,6 +164,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
         if(parentChannel.getDecodeConfiguration() instanceof DecodeConfigP25Phase1 phase1)
         {
             mIgnoreDataCalls = phase1.getIgnoreDataCalls();
+            mIgnoreEncryptedCalls = phase1.getIgnoreEncryptedCalls();
             createPhase1TrafficChannels(phase1.getTrafficChannelPoolSize(), phase1);
             DecodeConfigP25Phase2 phase2 = new DecodeConfigP25Phase2();
             DecoderFactory.transferJMBESettings(phase1, phase2);
@@ -165,6 +173,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
         else if(parentChannel.getDecodeConfiguration() instanceof DecodeConfigP25Phase2 phase2)
         {
             mIgnoreDataCalls = phase2.getIgnoreDataCalls();
+            mIgnoreEncryptedCalls = phase2.getIgnoreEncryptedCalls();
             DecodeConfigP25Phase1 phase1 = new DecodeConfigP25Phase1();
             DecoderFactory.transferJMBESettings(phase2, phase1);
             createPhase1TrafficChannels(phase2.getTrafficChannelPoolSize(), phase1);
@@ -176,6 +185,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
      * Talker alias manager
      * @return manager
      */
+    @Override
     public TalkerAliasManager getTalkerAliasManager()
     {
         return mTalkerAliasManager;
@@ -562,7 +572,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
     {
         long frequency = channel != null ? channel.getDownlinkFrequency() : 0;
 
-        if(frequency > 0)
+        if(frequency > 0 && !mIgnoreDataCalls)
         {
             mLock.lock();
 
@@ -637,7 +647,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
 
                 //update the ending timestamp so that the duration value is correctly calculated
                 trackerTS2.updateDurationTraffic(timestamp);
-                broadcast(trackerTS1);
+                broadcast(trackerTS2);
             }
             finally
             {
@@ -958,6 +968,43 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
     }
 
     /**
+     * Adds a talker alias that completed after the call ended (e.g. a P25 Phase 1 L3Harris talker alias in the TDULC
+     * messages) to the call event that just ended on the frequency and timeslot, when that event's FROM radio is the
+     * talker.  The event duration isn't changed.
+     *
+     * @param frequency of the traffic channel
+     * @param timeslot of the traffic channel (TIMESLOT_1 for Phase 1)
+     * @param radio that the talker alias belongs to
+     * @param talkerAlias to add
+     */
+    public void processTrafficTalkerAliasAfterCall(long frequency, int timeslot, RadioIdentifier radio,
+                                                   Identifier talkerAlias)
+    {
+        mLock.lock();
+
+        try
+        {
+            P25ChannelEventTracker tracker = getTracker(frequency, timeslot);
+
+            if(tracker != null && tracker.isComplete() && radio != null && talkerAlias != null)
+            {
+                Identifier from = tracker.getEvent().getIdentifierCollection()
+                        .getIdentifier(IdentifierClass.USER, Form.RADIO, Role.FROM);
+
+                if(from instanceof RadioIdentifier eventRadio && eventRadio.getValue().equals(radio.getValue()))
+                {
+                    tracker.addIdentifierIfMissing(talkerAlias);
+                    broadcast(tracker);
+                }
+            }
+        }
+        finally
+        {
+            mLock.unlock();
+        }
+    }
+
+    /**
      * Updates all current identifiers for an ongoing call event on the frequency and updates the event duration timestamp.
      *
      * Note: if this manager does not have an existing call event for the frequency, the update is ignored
@@ -1169,56 +1216,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
 
 
     /**
-     * Sets the alias list for the parent channel.  Used to identify calls to talkgroups that are aliased with the
-     * Do Not Monitor audio priority when the decoder is configured to ignore those calls.
-     * @param aliasList for the parent channel, can be null
-     */
-    public void setAliasList(AliasList aliasList)
-    {
-        mAliasList = aliasList;
-    }
-
-    /**
-     * Indicates if the call should not be decoded because the decoder is configured to ignore Do Not Monitor calls
-     * and the call's TO talkgroup is aliased with the Do Not Monitor audio priority.
-     *
-     * Patch group calls are only ignored when every patched talkgroup is aliased as Do Not Monitor and the patch
-     * group's own talkgroup is either aliased as Do Not Monitor or not aliased at all.  A patch with any monitored
-     * or un-aliased member talkgroup, or with patched radios, is always decoded.
-     * @param ic for the call
-     * @return true if a traffic channel should not be allocated for the call
-     */
-    private boolean isIgnoredDoNotMonitor(IdentifierCollection ic)
-    {
-        return ignoreText(ic) != null;
-    }
-
-    /**
-     * Why the call isn't followed, for the event's details: IGNORED_SKIP_DECODE when a talkgroup involved is set to
-     * Skip Decode on its alias, otherwise IGNORED_DO_NOT_MONITOR. Null when the call is followed as normal.
-     */
-    private String ignoreText(IdentifierCollection ic)
-    {
-        if(!isIgnored(ic))
-        {
-            return null;
-        }
-        Identifier to = ic.getToIdentifier();
-        if(to instanceof PatchGroupIdentifier pgi && pgi.getValue() != null)
-        {
-            List<TalkgroupIdentifier> members = pgi.getValue().getPatchedTalkgroupIdentifiers();
-            if(members != null && members.stream().anyMatch(this::isSkipDecode))
-            {
-                return IGNORED_SKIP_DECODE;
-            }
-            return isSkipDecode(pgi.getValue().getPatchGroup()) ? IGNORED_SKIP_DECODE :
-                mFollowAliasedOnly ? IGNORED_NO_ALIAS : IGNORED_DO_NOT_MONITOR;
-        }
-        return isSkipDecode(to) ? IGNORED_SKIP_DECODE : isUnaliasedNotFollowed(to) ? IGNORED_NO_ALIAS : IGNORED_DO_NOT_MONITOR;
-    }
-
-    /**
-     * Rod build: a Skip Decode talkgroup was just granted a frequency where a traffic channel is still running (it was
+     * Rod build: a talkgroup that is not followed (Do Not Follow / no alias) was just granted a frequency where a traffic channel is still running (it was
      * started for an earlier call and hasn't torn down yet). Stop that channel, so the skipped call is never decoded.
      * Phase 1 only - a Phase 2 channel can be carrying a wanted call on its other timeslot.
      * Note: the calling method holds mLock.
@@ -1234,120 +1232,82 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             mManagedPhase1TrafficChannels.contains(channel) &&
             mSkipStopping.add(channel))
         {
-            mLog.info("Skip Decode: stopping traffic channel on " + frequency + " - its frequency was granted to a skipped talkgroup");
+            mLog.info("Not followed: stopping traffic channel on " + frequency + " - its frequency was granted to a talkgroup that is not followed");
             broadcast(new ChannelEvent(channel, Event.REQUEST_DISABLE));
         }
     }
 
-    private boolean isIgnored(IdentifierCollection ic)
+    /**
+     * Rod build: the channel follows aliased talkgroups only, and the call's talkgroup has no alias in the channel's
+     * alias list. A patch isn't followed only when the patch group and every patched talkgroup are unaliased and no
+     * radios are patched.
+     */
+    private boolean isUnaliasedNotFollowed(IdentifierCollection ic)
     {
-        if(mAliasList == null || ic == null)
+        AliasList aliasList = getAliasList();
+        if(!mFollowAliasedOnly || aliasList == null || ic == null || ic.getToIdentifier() == null)
         {
             return false;
         }
-
         Identifier to = ic.getToIdentifier();
-
-        if(to == null)
-        {
-            return false;
-        }
-
         if(to.getForm() == Form.TALKGROUP)
         {
-            return isDoNotMonitor(to);
+            return aliasList.getAliases(to).isEmpty();
         }
-
         if(to instanceof PatchGroupIdentifier patchGroupIdentifier)
         {
             PatchGroup patchGroup = patchGroupIdentifier.getValue();
-
             if(patchGroup == null || patchGroup.hasPatchedRadios())
             {
                 return false;
             }
-
-            List<TalkgroupIdentifier> patchedTalkgroups = patchGroup.getPatchedTalkgroupIdentifiers();
-            TalkgroupIdentifier patchTalkgroup = patchGroup.getPatchGroup();
-            boolean patchTalkgroupAliased = patchTalkgroup != null && !mAliasList.getAliases(patchTalkgroup).isEmpty();
-
-            if(patchedTalkgroups == null || patchedTalkgroups.isEmpty())
-            {
-                //No known members - decide on the patch group talkgroup alone
-                return patchTalkgroupAliased && isDoNotMonitor(patchTalkgroup);
-            }
-
-            if(patchTalkgroupAliased && !isDoNotMonitor(patchTalkgroup))
+            if(patchGroup.getPatchGroup() != null && !aliasList.getAliases(patchGroup.getPatchGroup()).isEmpty())
             {
                 return false;
             }
-
-            for(TalkgroupIdentifier patchedTalkgroup: patchedTalkgroups)
+            for(TalkgroupIdentifier patched: patchGroup.getPatchedTalkgroupIdentifiers())
             {
-                if(!isDoNotMonitor(patchedTalkgroup))
+                if(!aliasList.getAliases(patched).isEmpty())
                 {
                     return false;
                 }
             }
-
             return true;
         }
-
         return false;
     }
 
     /**
-     * Indicates if calls to the talkgroup aren't followed: its alias has Skip Decode on, or (when the decoder is set to
-     * ignore Do Not Monitor calls) its alias has the Do Not Monitor audio priority (Listen off).
-     * @param talkgroup to check
-     * @return true if aliased as Do Not Monitor, false if not aliased or aliased with any other priority
+     * Rod build: the call isn't followed because of its alias (Do Not Follow, or no alias on a follow-aliased-only
+     * channel), so a traffic channel still running on its frequency is stopped. Data calls are left alone.
      */
-    private boolean isDoNotMonitor(Identifier talkgroup)
+    private static boolean isNotFollowed(String ignoreReason)
     {
-        if(talkgroup == null)
-        {
-            return false;
-        }
-
-        for(Alias alias: mAliasList.getAliases(talkgroup))
-        {
-            //Rod build: only Skip Decode. Listen off (Do Not Monitor) is stock again - speakers only.
-            if(alias != null && alias.isSkipDecode())
-            {
-                return true;
-            }
-        }
-
-        return isUnaliasedNotFollowed(talkgroup);
+        return IGNORE_DO_NOT_FOLLOW.equals(ignoreReason) || IGNORE_NO_ALIAS.equals(ignoreReason);
     }
 
     /**
-     * Rod build: the channel follows aliased talkgroups only and this talkgroup has no alias in its alias list.
+     * Indicates if the service options identify the call as encrypted.
+     * @param serviceOptions to check, optional null
+     * @return true if encrypted
      */
-    private boolean isUnaliasedNotFollowed(Identifier talkgroup)
+    private static boolean isEncrypted(ServiceOptions serviceOptions)
     {
-        return mFollowAliasedOnly && talkgroup != null && mAliasList != null && mAliasList.getAliases(talkgroup).isEmpty();
+        return serviceOptions != null && serviceOptions.isEncrypted();
     }
 
     /**
-     * Indicates if the talkgroup's alias has the Skip Decode switch on (Rod build).
+     * Updates the tracker's encrypted flag from the current service options.  When the talker changed (ie a new
+     * tracker was created from a channel grant that carries service options) the tracker takes the current value.
+     * Otherwise, the encrypted flag is only ever set (never cleared) since many update messages carry empty service
+     * options, which would otherwise make a known-encrypted call look unencrypted.
      */
-    private boolean isSkipDecode(Identifier talkgroup)
+    private static void updateEncrypted(P25ChannelEventTracker tracker, ServiceOptions serviceOptions)
     {
-        if(talkgroup == null || mAliasList == null)
+        if(isEncrypted(serviceOptions))
         {
-            return false;
+            tracker.setEncrypted(true);
         }
-
-        for(Alias alias: mAliasList.getAliases(talkgroup))
-        {
-            if(alias != null && alias.isSkipDecode())
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -1360,17 +1320,14 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
      * @param identifierCollection containing identifiers for the call
      * @param timestamp of the request event
      */
-    private void requestTrafficChannelStart(Channel trafficChannel, APCO25Channel apco25Channel,
+    private boolean requestTrafficChannelStart(Channel trafficChannel, APCO25Channel apco25Channel,
                                             IdentifierCollection identifierCollection, long timestamp)
     {
         if(apco25Channel != null && apco25Channel.getDownlinkFrequency() > 0 && getInterModuleEventBus() != null)
         {
             SourceConfigTuner sourceConfig = new SourceConfigTuner();
             sourceConfig.setFrequency(apco25Channel.getDownlinkFrequency());
-            if(mParentChannel.getSourceConfiguration() instanceof SourceConfigTuner parentConfigTuner)
-            {
-                sourceConfig.setPreferredTuner(parentConfigTuner.getPreferredTuner());
-            }
+            sourceConfig.setPreferredTuner(getPreferredTuner(mParentChannel));
             trafficChannel.setSourceConfiguration(sourceConfig);
 
             //If this is a phase2 request and we have scramble/randomizer parameters, set them
@@ -1387,6 +1344,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             startChannelRequest.addPreloadDataContent(new PatchGroupPreLoadDataContent(identifierCollection, timestamp));
             startChannelRequest.addPreloadDataContent(new P25FrequencyBandPreloadDataContent(mFrequencyBandMap.values()));
             getInterModuleEventBus().post(startChannelRequest);
+            return true;
         }
         else
         {
@@ -1399,7 +1357,65 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             {
                 mAvailablePhase2TrafficChannelQueue.add(trafficChannel);
             }
+
+            return false;
         }
+    }
+
+    /**
+     * Calls announced by this control channel and what became of each, for node health reports.  Counted from the
+     * first channel grant, as on DMR and NXDN: a conventional P25 channel, which grants none, is reported as a channel
+     * whatever control messages (a call alert, a status) it decodes, never as a trunked site with no calls.
+     */
+    private CallTally calls()
+    {
+        if(mCallTally == null)
+        {
+            mCallTally = HealthRegistry.getInstance().calls(mParentChannel);
+        }
+
+        return mCallTally;
+    }
+
+    /**
+     * Reason a grant is left untuned, or null to tune it.
+     */
+    private String getIgnoreReason(IdentifierCollection ic, boolean isDataChannelGrant, DecodeEventType decodeEventType)
+    {
+        if(mIgnoreDataCalls && isDataGrant(isDataChannelGrant, decodeEventType))
+        {
+            return IGNORE_DATA_CALL;
+        }
+
+        if(isDoNotFollow(ic.getToIdentifier()))
+        {
+            return IGNORE_DO_NOT_FOLLOW;
+        }
+
+        if(isUnaliasedNotFollowed(ic))
+        {
+            return IGNORE_NO_ALIAS;   //Rod build
+        }
+
+        return null;
+    }
+
+    /**
+     * Health report outcome for a grant left untuned for the reason from getIgnoreReason().
+     */
+    private static CallOutcome ignoreOutcome(String ignoreReason)
+    {
+        return IGNORE_DATA_CALL.equals(ignoreReason) ? CallOutcome.DATA : CallOutcome.IGNORED;
+    }
+
+    /**
+     * Some data grants (L3Harris private and unit-to-unit data) are typed as data calls without being listed as data
+     * channel grants, so the event type is checked as well.
+     */
+    private static boolean isDataGrant(boolean isDataChannelGrant, DecodeEventType decodeEventType)
+    {
+        return isDataChannelGrant || decodeEventType == DecodeEventType.DATA_CALL ||
+            decodeEventType == DecodeEventType.DATA_CALL_ENCRYPTED;
     }
 
     /**
@@ -1420,6 +1436,8 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                                                   boolean isDataChannelGrant, long timestamp, String context)
     {
         long frequency = apco25Channel.getDownlinkFrequency();
+        String ignoreReason = getIgnoreReason(ic, isDataChannelGrant, decodeEventType);
+        boolean ignore = ignoreReason != null;
 
         P25ChannelEventTracker tracker = getTrackerRemoveIfStale(frequency, P25P1Message.TIMESLOT_1, timestamp);
 
@@ -1431,7 +1449,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             {
                 P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                     .channelDescriptor(apco25Channel)
-                    .details((isIgnoredDoNotMonitor(ic) ? ignoreText(ic) + " - " : "") +
+                    .details((isNotFollowed(ignoreReason) ? "IGNORED: " + ignoreReason + " - " : "") +
                         "CONTINUE - PHASE 1 CHANNEL GRANT " + (serviceOptions != null ? serviceOptions : ""))
                     .identifiers(ic)
                     .build();
@@ -1439,6 +1457,8 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                 tracker = new P25ChannelEventTracker(event);
                 addTracker(tracker, frequency, P25P1Message.TIMESLOT_1);
             }
+
+            updateEncrypted(tracker, serviceOptions);
 
             //The tracked event can have an empty FROM identifier at start of call ... update here
             tracker.addIdentifierIfMissing(from);
@@ -1449,15 +1469,15 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             broadcast(tracker);
 
             //Rod build: a skipped call still going on a frequency where a traffic channel is running - stop it
-            if(isIgnoredDoNotMonitor(ic))
+            if(isNotFollowed(ignoreReason))
             {
                 stopChannelForSkip(frequency);
             }
 
             //Even though we have a tracked event, the initial channel grant may have been rejected.  Check to see if there
             //is a traffic channel allocated.  If not, allocate one and update the event description.
-            if(!mAllocatedTrafficChannelMap.containsKey(frequency) && !(mIgnoreDataCalls && isDataChannelGrant) &&
-                !isIgnoredDoNotMonitor(ic))
+            if(!mAllocatedTrafficChannelMap.containsKey(frequency) && !ignore &&
+                !(mIgnoreEncryptedCalls && tracker.isEncrypted()))
             {
                 Channel trafficChannel = mAvailablePhase1TrafficChannelQueue.poll();
 
@@ -1474,49 +1494,60 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                     tracker.addChannelDescriptorIfMissing(apco25Channel);
                     broadcast(tracker);
 
-                    requestTrafficChannelStart(trafficChannel, apco25Channel, ic, timestamp);
+                    startAndTally(tracker, trafficChannel, apco25Channel, ic, timestamp);
                 }
                 else
                 {
                     tracker.setDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED);
+                    tracker.tally(calls(), CallOutcome.NO_RECORDER);
                 }
             }
 
+            tallyFollowedOrIgnored(tracker, frequency, isDataChannelGrant);
             return;
         }
 
-        if(mIgnoreDataCalls && isDataChannelGrant)
+        if(ignore)
         {
             if(tracker == null)
             {
                 P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                         .channelDescriptor(apco25Channel)
-                        .details("IGNORED: PHASE 1 DATA CALL " + (serviceOptions != null ? serviceOptions : ""))
+                        .details("IGNORED: PHASE 1 " + ignoreReason + " " + (serviceOptions != null ? serviceOptions : ""))
                         .identifiers(ic)
                         .build();
                 tracker = new P25ChannelEventTracker(event);
+                tracker.tally(calls(), ignoreOutcome(ignoreReason));
                 addTracker(tracker, frequency, P25P1Message.TIMESLOT_1);
                 broadcast(tracker);
+            }
+
+            if(isNotFollowed(ignoreReason))
+            {
+                stopChannelForSkip(frequency);   //Rod build: don't let a channel still running on this frequency decode it
             }
 
             return;
         }
 
-        if(isIgnoredDoNotMonitor(ic))
+        //Don't allocate a traffic channel for an encrypted call, unless a traffic channel is already allocated for the
+        //frequency in which case the call will be processed by the running traffic channel.
+        if(mIgnoreEncryptedCalls && isEncrypted(serviceOptions) && !mAllocatedTrafficChannelMap.containsKey(frequency))
         {
-            P25ChannelGrantEvent ignoredEvent = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
+            P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                     .channelDescriptor(apco25Channel)
-                    .details(ignoreText(ic) + " - PHASE 1 CHANNEL GRANT " + (serviceOptions != null ? serviceOptions : ""))
+                    .details("IGNORED: ENCRYPTED - PHASE 1 CHANNEL GRANT " + serviceOptions)
                     .identifiers(ic)
                     .build();
-            tracker = new P25ChannelEventTracker(ignoredEvent);
+            tracker = new P25ChannelEventTracker(event);
+            tracker.setEncrypted(true);
+            tracker.tally(calls(), CallOutcome.ENCRYPTED);
             addTracker(tracker, frequency, P25P1Message.TIMESLOT_1);
             broadcast(tracker);
-            stopChannelForSkip(frequency);   //Rod build: don't let a channel still running on this frequency decode it
             return;
         }
 
-        String details = isDataChannelGrant ? "PHASE 1 DATA CHANNEL GRANT " : "PHASE 1 CHANNEL GRANT " +
+        String details = (isDataChannelGrant ? "PHASE 1 DATA CHANNEL GRANT " : "PHASE 1 CHANNEL GRANT ") +
                 (serviceOptions != null ? serviceOptions : "");
 
         P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
@@ -1525,6 +1556,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             .identifiers(ic)
             .build();
         tracker = new P25ChannelEventTracker(event);
+        updateEncrypted(tracker, serviceOptions);
         addTracker(tracker, frequency, P25P1Message.TIMESLOT_1);
 
         //Allocate a traffic channel for the downlink frequency if one isn't already allocated
@@ -1535,13 +1567,55 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             if(trafficChannel == null)
             {
                 tracker.setDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED + " - " + (event.getDetails() != null ? event.getDetails() : ""));
+                tracker.tally(calls(), CallOutcome.NO_RECORDER);
                 return;
             }
 
-            requestTrafficChannelStart(trafficChannel, apco25Channel, ic, timestamp);
+            startAndTally(tracker, trafficChannel, apco25Channel, ic, timestamp);
+        }
+        else
+        {
+            tracker.tally(calls(), CallOutcome.RECORDED);
         }
 
         broadcast(tracker);
+    }
+
+    /**
+     * Starts a traffic channel for a call and counts the call as recorded.  It's counted before the request, because a
+     * request no tuner can take is rejected while it's made (the rejection moves the call to noSource), and a call
+     * counted after would be counted recorded over it.  A grant whose channel can't be turned into a frequency is
+     * never requested: noFrequency.
+     */
+    private void startAndTally(P25ChannelEventTracker tracker, Channel trafficChannel, APCO25Channel apco25Channel,
+                               IdentifierCollection ic, long timestamp)
+    {
+        tracker.tally(calls(), CallOutcome.RECORDED);
+
+        if(!requestTrafficChannelStart(trafficChannel, apco25Channel, ic, timestamp))
+        {
+            tracker.tally(calls(), CallOutcome.NO_FREQUENCY);
+        }
+    }
+
+    /**
+     * Counts a continuing call that this update didn't try to allocate a traffic channel for: followed when a
+     * traffic channel is running on its frequency, or ignored by the user's choice.
+     */
+    private void tallyFollowedOrIgnored(P25ChannelEventTracker tracker, long frequency, boolean isDataChannelGrant)
+    {
+        if(mAllocatedTrafficChannelMap.containsKey(frequency))
+        {
+            tracker.tally(calls(), CallOutcome.RECORDED);
+        }
+        else if(mIgnoreDataCalls && isDataChannelGrant)
+        {
+            tracker.tally(calls(), CallOutcome.DATA);
+        }
+        else if(mIgnoreEncryptedCalls && tracker.isEncrypted())
+        {
+            tracker.tally(calls(), CallOutcome.ENCRYPTED);
+        }
     }
 
     /**
@@ -1569,6 +1643,8 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
         int timeslot = apco25Channel.getTimeslot();
         long frequency = apco25Channel.getDownlinkFrequency();
         ic.setTimeslot(timeslot);
+        String ignoreReason = getIgnoreReason(ic, isDataChannelGrant, decodeEventType);
+        boolean ignore = ignoreReason != null;
 
         P25ChannelEventTracker tracker = getTrackerRemoveIfStale(apco25Channel, timestamp);
 
@@ -1580,7 +1656,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             {
                 P25ChannelGrantEvent continuationGrantEvent = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                     .channelDescriptor(apco25Channel)
-                    .details((isIgnoredDoNotMonitor(ic) ? ignoreText(ic) + " - " : "") +
+                    .details((isNotFollowed(ignoreReason) ? "IGNORED: " + ignoreReason + " - " : "") +
                         "CONTINUE - PHASE 2 CHANNEL GRANT " + (serviceOptions != null ? serviceOptions : ""))
                     .identifiers(ic)
                     .timeslot(apco25Channel.getTimeslot())
@@ -1591,14 +1667,19 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                 broadcast(tracker);
             }
 
+            updateEncrypted(tracker, serviceOptions);
+
             //update the ending timestamp so that the duration value is correctly calculated
             tracker.updateDurationControl(timestamp);
             broadcast(tracker);
 
             //Even though we have a tracked event, the initial channel grant may have been rejected.  Check to see if there
             //is a traffic channel allocated.  If not, allocate one and update the event description.
-            if(!mAllocatedTrafficChannelMap.containsKey(frequency) && !(mIgnoreDataCalls && isDataChannelGrant) &&
-                (getCurrentControlFrequency() != frequency) && !isIgnoredDoNotMonitor(ic))
+            //Note: a phase 2 traffic channel carries two timeslots.  An encrypted call on this timeslot doesn't cause
+            //the channel to be allocated, but a clear call on the other timeslot will allocate the channel through
+            //its own tracker and then both timeslots are processed by the traffic channel.
+            if(!mAllocatedTrafficChannelMap.containsKey(frequency) && !ignore &&
+                !(mIgnoreEncryptedCalls && tracker.isEncrypted()) && (getCurrentControlFrequency() != frequency))
             {
                 Channel trafficChannel = mAvailablePhase2TrafficChannelQueue.poll();
 
@@ -1607,41 +1688,58 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                     tracker.setDetails("PHASE 2 CHANNEL GRANT " + (serviceOptions != null ? serviceOptions : ""));
                     tracker.addChannelDescriptorIfMissing(apco25Channel);
                     broadcast(tracker);
-                    requestTrafficChannelStart(trafficChannel, apco25Channel, ic, timestamp);
+
+                    startAndTally(tracker, trafficChannel, apco25Channel, ic, timestamp);
                 }
                 else
                 {
                     tracker.setDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED);
+                    tracker.tally(calls(), CallOutcome.NO_RECORDER);
                 }
+            }
+
+            if(getCurrentControlFrequency() == frequency)
+            {
+                tracker.tally(calls(), CallOutcome.RECORDED);
+            }
+            else
+            {
+                tallyFollowedOrIgnored(tracker, frequency, isDataChannelGrant);
             }
 
             return;
         }
 
-        if(mIgnoreDataCalls && isDataChannelGrant && tracker == null)
+        if(ignore && tracker == null)
         {
             P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                 .channelDescriptor(apco25Channel)
-                .details("PHASE 2 DATA CALL IGNORED: " + (serviceOptions != null ? serviceOptions : ""))
+                .details("PHASE 2 " + ignoreReason + " IGNORED: " + (serviceOptions != null ? serviceOptions : ""))
                 .identifiers(ic)
                 .timeslot(apco25Channel.getTimeslot())
                 .build();
 
             tracker = new P25ChannelEventTracker(event);
-            addTracker(tracker, frequency, P25P1Message.TIMESLOT_1);
+            tracker.tally(calls(), ignoreOutcome(ignoreReason));
+            addTracker(tracker, frequency, timeslot);
             broadcast(tracker);
             return;
         }
 
-        if(isIgnoredDoNotMonitor(ic))
+        //Don't allocate a traffic channel for an encrypted call.  If the frequency is already allocated (ie there's a
+        //call on the other timeslot), the running traffic channel will process this timeslot as well.
+        if(mIgnoreEncryptedCalls && isEncrypted(serviceOptions) && !mAllocatedTrafficChannelMap.containsKey(frequency))
         {
-            P25ChannelGrantEvent ignoredEvent = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
+            P25ChannelGrantEvent event = P25ChannelGrantEvent.builder(decodeEventType, timestamp, serviceOptions)
                 .channelDescriptor(apco25Channel)
-                .details(ignoreText(ic) + " - PHASE 2 CHANNEL GRANT " + (serviceOptions != null ? serviceOptions : ""))
+                .details("IGNORED: ENCRYPTED - PHASE 2 CHANNEL GRANT " + serviceOptions)
                 .identifiers(ic)
-                .timeslot(apco25Channel.getTimeslot())
+                .timeslot(timeslot)
                 .build();
-            tracker = new P25ChannelEventTracker(ignoredEvent);
+
+            tracker = new P25ChannelEventTracker(event);
+            tracker.setEncrypted(true);
+            tracker.tally(calls(), CallOutcome.ENCRYPTED);
             addTracker(tracker, frequency, timeslot);
             broadcast(tracker);
             return;
@@ -1655,6 +1753,7 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             .build();
 
         tracker = new P25ChannelEventTracker(event);
+        updateEncrypted(tracker, serviceOptions);
         addTracker(tracker, frequency, timeslot);
 
         //Allocate a traffic channel for the downlink frequency if one isn't already allocated
@@ -1665,11 +1764,17 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
             if(trafficChannel == null)
             {
                 tracker.setDetails(MAX_TRAFFIC_CHANNELS_EXCEEDED + " - IGNORED");
+                tracker.tally(calls(), CallOutcome.NO_RECORDER);
             }
             else
             {
-                requestTrafficChannelStart(trafficChannel, apco25Channel, ic, timestamp);
+                startAndTally(tracker, trafficChannel, apco25Channel, ic, timestamp);
             }
+        }
+        else
+        {
+            //A traffic channel is running on the frequency, or it's the control channel's own: followed.
+            tracker.tally(calls(), CallOutcome.RECORDED);
         }
 
         broadcast(tracker);
@@ -2004,6 +2109,11 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                                         //processing manager set the 'tuner not available' in the details already
                                         P25ChannelEventTracker tracker = getTracker(rejectedFrequency, P25P1Message.TIMESLOT_1);
 
+                                        if(tracker != null && tracker.getCallOutcome() == CallOutcome.RECORDED)
+                                        {
+                                            tracker.tally(calls(), CallOutcome.NO_SOURCE);
+                                        }
+
                                         if(tracker != null && !tracker.getEvent().getDetails().contains(CHANNEL_START_REJECTED))
                                         {
                                             tracker.setDetails(CHANNEL_START_REJECTED + " " + channelEvent.getDescription() +
@@ -2055,6 +2165,10 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                                         P25ChannelEventTracker tracker = getTracker(rejectedFrequency, P25P1Message.TIMESLOT_1);
                                         if (tracker != null)
                                         {
+                                            if(tracker.getCallOutcome() == CallOutcome.RECORDED)
+                                            {
+                                                tracker.tally(calls(), CallOutcome.NO_SOURCE);
+                                            }
                                             broadcast(tracker);
                                         }
 
@@ -2063,6 +2177,10 @@ public class P25TrafficChannelManager extends TrafficChannelManager implements I
                                         P25ChannelEventTracker tracker2 = getTracker(rejectedFrequency, P25P1Message.TIMESLOT_2);
                                         if (tracker2 != null)
                                         {
+                                            if(tracker2.getCallOutcome() == CallOutcome.RECORDED)
+                                            {
+                                                tracker2.tally(calls(), CallOutcome.NO_SOURCE);
+                                            }
                                             broadcast(tracker2);
                                         }
                                     });

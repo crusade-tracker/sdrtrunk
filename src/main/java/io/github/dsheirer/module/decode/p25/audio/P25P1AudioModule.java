@@ -1,6 +1,6 @@
 /*
  * *****************************************************************************
- * Copyright (C) 2014-2024 Dennis Sheirer
+ * Copyright (C) 2014-2026 Dennis Sheirer
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,16 +22,19 @@ import io.github.dsheirer.alias.AliasList;
 import io.github.dsheirer.audio.codec.mbe.ImbeAudioModule;
 import io.github.dsheirer.audio.squelch.SquelchState;
 import io.github.dsheirer.audio.squelch.SquelchStateEvent;
-import io.github.dsheirer.dsp.gain.NonClippingGain;
 import io.github.dsheirer.message.IMessage;
+import io.github.dsheirer.module.decode.config.AccessCodeFilter;
+import io.github.dsheirer.module.decode.p25.phase1.P25P1NacGate;
+import io.github.dsheirer.module.decode.p25.phase1.message.P25P1Message;
 import io.github.dsheirer.module.decode.p25.phase1.message.hdu.HDUMessage;
 import io.github.dsheirer.module.decode.p25.phase1.message.ldu.LDU1Message;
 import io.github.dsheirer.module.decode.p25.phase1.message.ldu.LDU2Message;
 import io.github.dsheirer.module.decode.p25.phase1.message.ldu.LDUMessage;
-import io.github.dsheirer.preference.UserPreferences;
+import io.github.dsheirer.settings.Settings;
 import io.github.dsheirer.sample.Listener;
 import java.util.ArrayList;
 import java.util.List;
+import jmbe.frame.CorrectedIMBEFrame;
 
 public class P25P1AudioModule extends ImbeAudioModule
 {
@@ -40,15 +43,25 @@ public class P25P1AudioModule extends ImbeAudioModule
 
     private SquelchStateListener mSquelchStateListener = new SquelchStateListener();
     private List<LDUMessage> mCachedLDUMessages = new ArrayList<>();
-    private final io.github.dsheirer.module.decode.p25.audio.quality.ImbeVoiceQuality mVoiceQuality =
-        new io.github.dsheirer.module.decode.p25.audio.quality.ImbeVoiceQuality();
+    private P25P1NacGate mNacGate = new P25P1NacGate(null);
     //Rod build: for the call's "ended by" details - last message type seen and time of the last voice frame
     private String mLastMessageType;
     private long mLastVoiceFrameTime;
 
-    public P25P1AudioModule(UserPreferences userPreferences, AliasList aliasList)
+    public P25P1AudioModule(Settings settings, AliasList aliasList)
     {
-        super(userPreferences, aliasList);
+        super(settings, aliasList);
+    }
+
+    /**
+     * Sets the Network Access Code (NAC) filter for the audio path.  The audio module receives the decoded message
+     * stream in parallel with the decoder state, so the decoder state's NAC filter does not gate audio: without this
+     * filter, voice frames from a co-channel transmitter with a different NAC would be decoded into the call audio.
+     * @param nacFilter to apply, or null to pass all audio.
+     */
+    public void setNacFilter(AccessCodeFilter nacFilter)
+    {
+        mNacGate = new P25P1NacGate(nacFilter);
     }
 
     @Override
@@ -67,6 +80,7 @@ public class P25P1AudioModule extends ImbeAudioModule
     public void reset()
     {
         getIdentifierCollection().clear();
+        mNacGate.reset();
     }
 
     @Override
@@ -83,9 +97,15 @@ public class P25P1AudioModule extends ImbeAudioModule
      */
     public void receive(IMessage message)
     {
-        if(message instanceof io.github.dsheirer.module.decode.p25.phase1.message.P25P1Message p1 && p1.getDUID() != null)
+        //NAC filter: drop header and voice frames from co-channel transmitters with a non-matching NAC
+        if(message instanceof P25P1Message && !mNacGate.passes(message))
         {
-            mLastMessageType = p1.getDUID().getLabel().trim();
+            return;
+        }
+
+        if(message instanceof P25P1Message p1 && p1.getDUID() != null)
+        {
+            mLastMessageType = p1.getDUID().getLabel().trim();   //Rod build
         }
 
         if(hasAudioCodec())
@@ -145,15 +165,16 @@ public class P25P1AudioModule extends ImbeAudioModule
         mLastVoiceFrameTime = System.currentTimeMillis();
         if(!mEncryptedCall)
         {
-            for(byte[] frame : ldu.getIMBEFrames())
+            List<byte[]> frames = ldu.getIMBEFrames();
+
+            //Frames are error corrected for the voice quality measure.  A JMBE library (version 3+) also synthesizes
+            //audio from the corrected frames.
+            List<CorrectedIMBEFrame> correctedFrames = ldu.getCorrectedIMBEFrames();
+
+            for(int x = 0; x < frames.size(); x++)
             {
-                boolean bad = mVoiceQuality.isBad(frame);   //Rod build: measurement only, on a copy of the bits
-                addAudio(getAudioCodec().getAudio(frame));   //Dennis #2489: no extra gain (JMBE 2 has AGC)
-                io.github.dsheirer.audio.AudioSegment segment = getAudioSegment();
-                if(segment != null)
-                {
-                    segment.addVoiceFrameQuality(bad, mVoiceQuality.getLastErrors());
-                }
+                addAudio(getAudio(frames.get(x), correctedFrames.get(x)));
+                addVoiceFrameErrors(correctedFrames.get(x).getErrors()[0]);
             }
         }
         else
@@ -183,7 +204,6 @@ public class P25P1AudioModule extends ImbeAudioModule
                 mLastMessageType = null;
                 mLastVoiceFrameTime = 0;
                 closeAudioSegment();
-                mVoiceQuality.reset();
                 mEncryptedCallStateEstablished = false;
                 mEncryptedCall = false;
                 mCachedLDUMessages.clear();
