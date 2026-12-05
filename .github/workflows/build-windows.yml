@@ -1,9 +1,10 @@
 # Builds SDR-Trunk for Windows from any point in DSheirer/sdrtrunk's history, on GitHub's servers.
 # Each build is kept as its own release, so older builds are never overwritten.
-# Give it a name ("Remote control", "Auto PPM fix") and that is what the release, its tag, the zip and SDR-Trunk's
-# zip show. A branch build gets the next running number: "Rod build 016 - Remote control (2026-10-16)", tag
-# rod-016-remote-control, and SDR-Trunk's title bar, zip and the scanner's admin page show rod-016.
-# Leave the name empty for the old build-<date>-<commit> style.
+# A branch build (e.g. rod-build) gets the next running number and nothing else: release "Rod build 049 (2026-12-06)",
+# tag rod-049, and SDR-Trunk's title bar, zip and the scanner's admin page show rod-049. The release notes list every
+# change since the previous rod build. A name is optional and only adds a heading to the notes.
+# Builds of Dennis's own code (no branch): give a name for the sdrtrunk-<date>-NN-name style, or leave it empty for the
+# old build-<date>-<commit> style.
 #
 # Run it: Actions tab -> "Build Windows (choose version)" -> Run workflow -> enter a version -> Run.
 #   latest       newest code on DSheirer/sdrtrunk
@@ -24,7 +25,7 @@ on:
         required: false
         default: ''
       name:
-        description: 'Name for this build, e.g. Remote control (optional)'
+        description: 'Optional heading for the release notes (branch builds are named rod-NNN only)'
         required: false
         default: ''
 
@@ -69,8 +70,8 @@ jobs:
           TAG="build-$CDATE-$SHORT$SUFFIX"
           TITLE="SDR-Trunk $CDATE ($SHORT)$SUFFIX"
           VERSION="$CDATE-$SHORT$SUFFIX"
-          if [ -n "$NAME" ]; then
-            # Named build: date it was built, the day's build number, and the name.
+          if [ -n "$NAME" ] || [ -n "$BRANCH" ]; then
+            # Branch builds: rod-NNN. Named builds of Dennis's code: date it was built, the day's build number, the name.
             BDATE=$(TZ=America/New_York date +%Y-%m-%d)
             SLUG=$(echo "$NAME" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//' | cut -c1-40)
             WHO=$([ -n "$BRANCH" ] && echo "Rod build" || echo "SDR-Trunk")
@@ -79,13 +80,16 @@ jobs:
               # Rod builds: one running number that never resets (rod-016, rod-017 ...), 3 digits so GitHub lists the
               # newest first. The 15 builds before this scheme used dated names, so numbering starts at 016.
               LAST=$(gh api "repos/${{ github.repository }}/git/matching-refs/tags/rod-" --jq '.[].ref' 2>/dev/null \
-                     | sed -n 's#^refs/tags/rod-\([0-9][0-9][0-9]\)-.*#\1#p' | sort -n | tail -1)
+                     | sed -n 's#^refs/tags/rod-\([0-9][0-9][0-9]\)\(-.*\)\{0,1\}$#\1#p' | sort -n | tail -1)
               N=$((10#${LAST:-15})); [ "$N" -lt 15 ] && N=15
               N=$((N + 1))
               NUM=$(printf %03d $N)
-              TAG="rod-$NUM-$SLUG"
-              while gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" >/dev/null 2>&1; do N=$((N+1)); NUM=$(printf %03d $N); TAG="rod-$NUM-$SLUG"; done
-              TITLE="Rod build $NUM - $NAME ($BDATE)"
+              TAG="rod-$NUM"
+              while gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" >/dev/null 2>&1; do N=$((N+1)); NUM=$(printf %03d $N); TAG="rod-$NUM"; done
+              TITLE="Rod build $NUM ($BDATE)"
+              # The previous rod build (its tag points at the commit it was built from), for the release notes
+              PREV=$(gh api "repos/${{ github.repository }}/git/matching-refs/tags/rod-" --jq '.[].ref' 2>/dev/null \
+                     | sed -n 's#^refs/tags/\(rod-\([0-9][0-9][0-9]\)\(-.*\)\{0,1\}\)$#\2 \1#p' | sort -n | tail -1 | cut -d' ' -f2)
               # Title bar, zip and the admin page all show rod-016
               VERSION="rod-$NUM"
             else
@@ -111,6 +115,7 @@ jobs:
             echo "VERSION=$VERSION"
             echo "SUFFIX=$SUFFIX"
             echo "BASE=$(git merge-base "$SHA" origin/master | cut -c1-7)"
+            echo "PREV=${PREV:-}"
           } >> "$GITHUB_ENV"
           echo "Building $SHORT from $CDATE: $(git log -1 --format=%s "$SHA")"
 
@@ -138,9 +143,20 @@ jobs:
             if [ -n "$SUFFIX" ]; then
               echo "SDR-Trunk built from branch **${{ inputs.branch }}** of this fork (commit ${SHORT}), based on DSheirer/sdrtrunk commit ${BASE}."
               echo
-              echo "Changes on this branch:"
-              echo
-              git log --format='- %s' "${BASE}..${SHA}"
+              PREVSHA=""
+              if [ -n "$PREV" ]; then
+                git fetch -q "https://github.com/${{ github.repository }}.git" "refs/tags/$PREV:refs/tags/$PREV" 2>/dev/null && \
+                  PREVSHA=$(git rev-parse "$PREV^{commit}" 2>/dev/null)
+              fi
+              if [ -n "$PREVSHA" ]; then
+                echo "Changes since $PREV (Rod build changes and Dennis's changes merged in):"
+                echo
+                git log --no-merges --format='- %cd %s' --date=short "${PREVSHA}..${SHA}" | head -200
+              else
+                echo "Changes on this branch:"
+                echo
+                git log --no-merges --format='- %s' "${BASE}..${SHA}"
+              fi
               echo
             else
               echo "SDR-Trunk built from DSheirer/sdrtrunk commit [${SHORT}](https://github.com/DSheirer/sdrtrunk/commit/${SHA}), last change ${CDATE}."
