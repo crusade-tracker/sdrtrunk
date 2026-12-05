@@ -158,6 +158,21 @@ public class StatusReporter
                           io.github.dsheirer.settings.Settings userPreferences)
     {
         mUserPreferences = userPreferences;
+        //Rod build: per-channel signal level (Dennis's measure, off by default) is reported to the scanner's admin page
+        //for its channel diagnosis - turned on once here, and it stays as the user leaves it after that
+        try
+        {
+            java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(StatusReporter.class);
+            if(!prefs.getBoolean("signal.level.enabled.once", false) && userPreferences != null)
+            {
+                userPreferences.getTunerSettings().setChannelSignalLevel(true);
+                prefs.putBoolean("signal.level.enabled.once", true);
+            }
+        }
+        catch(Exception e)
+        {
+            //not critical
+        }
         mTunerManager = tunerManager;
         mChannelProcessingManager = playlistManager.getChannelProcessingManager();
         mBroadcastModel = playlistManager.getBroadcastModel();
@@ -1019,6 +1034,12 @@ public class StatusReporter
             if(md.hasTimeslot())
             {
                 m.put("timeslot", md.getTimeslot());
+            }
+            //Rod build: channel baseband power in dBFS, measured once a second (Dennis's Signal column)
+            Double level = md.getSignalLevel();
+            if(level != null && !level.isNaN())
+            {
+                m.put("signalDb", level.isInfinite() ? null : Math.round(level * 10) / 10.0);
             }
             if(md.hasFromIdentifier())
             {
